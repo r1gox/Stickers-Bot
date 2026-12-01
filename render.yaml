@@ -1,0 +1,32 @@
+# Blueprint de Render – Background Worker
+# https://render.com/docs/blueprint-spec
+
+services:
+  - type: worker
+    name: rigo-stickers-bot
+    runtime: node
+    plan: starter          # o free (con limitaciones)
+    region: oregon         # cambia si prefieres
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_PATH
+        value: /data/session
+      - key: TMP_PATH
+        value: /data/tmp
+      - key: PACK_NAME
+        value: Rigo Stickers
+      - key: PACK_AUTHOR
+        value: Rigo Stickers Bot
+      - key: LOG_LEVEL
+        value: info
+      - key: MAX_DURATION_SEC
+        value: "10"
+      - key: MAX_FILE_SIZE_MB
+        value: "15"
+    disk:
+      name: rigo-stickers-data
+      mountPath: /data
+      sizeGB: 1
