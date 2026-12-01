@@ -1,4 +1,3 @@
-
 import {
   makeWASocket,
   useMultiFileAuthState,
@@ -35,119 +34,127 @@ const processed = new NodeCache({
 
 let sock = null;
 let isConnecting = false;
+let reconnectTimer = null;
 
-/**
- * Normaliza un JID para comparar números de WhatsApp.
- */
+/** Normaliza un JID quitando el identificador de dispositivo. */
 function normalizeJid(jid) {
-  if (!jid) return '';
-
-  return jid
-    .split(':')[0]
-    .split('@')[0]
-    .replace(/\D/g, '');
+  if (typeof jid !== 'string' || !jid) return '';
+  const at = jid.lastIndexOf('@');
+  if (at < 0) return jid.split(':')[0];
+  const user = jid.slice(0, at).split(':')[0];
+  const server = jid.slice(at + 1).toLowerCase();
+  return `${user}@${server}`;
 }
 
 /**
- * Comprueba si el mensaje viene del chat personal
- * de la cuenta que tiene vinculada el bot.
- *
- * Permite responder en el chat propio sin permitir
- * que el bot procese mensajes enviados a otros chats.
+ * Baileys puede identificar la misma cuenta mediante PN (@s.whatsapp.net)
+ * o LID (@lid). Comparamos ambos identificadores propios cuando existen.
  */
 function isOwnPrivateChat(msg) {
-  if (!sock?.user || !msg?.key?.remoteJid) {
-    return false;
+  const remoteJid = normalizeJid(msg?.key?.remoteJid);
+  if (!remoteJid || !sock?.user) return false;
+
+  const server = remoteJid.split('@').pop();
+  if (server !== 's.whatsapp.net' && server !== 'lid') return false;
+
+  const ownJids = [sock.user.id, sock.user.lid]
+    .map(normalizeJid)
+    .filter(Boolean);
+
+  if (ownJids.includes(remoteJid)) return true;
+
+  // Fallback seguro: comparar números solamente entre JID telefónicos,
+  // nunca comparar los dígitos de un LID con los de un número telefónico.
+  if (server === 's.whatsapp.net') {
+    const remoteNumber = remoteJid.split('@')[0];
+    return ownJids.some((jid) =>
+      jid.endsWith('@s.whatsapp.net') &&
+      jid.split('@')[0] === remoteNumber
+    );
   }
 
-  const ownNumber = normalizeJid(sock.user.id);
-  const chatNumber = normalizeJid(msg.key.remoteJid);
-
-  const isPrivateChat =
-    msg.key.remoteJid.endsWith('@s.whatsapp.net') ||
-    msg.key.remoteJid.endsWith('@lid');
-
-  return (
-    isPrivateChat &&
-    ownNumber !== '' &&
-    chatNumber !== '' &&
-    ownNumber === chatNumber
-  );
+  return false;
 }
 
-/**
- * Extrae el texto del comando y el mensaje citado.
- */
-function getCommandAndMedia(msg) {
-  const m = msg.message;
-
-  if (!m) {
-    return {
-      cmd: null,
-      mediaMsg: null,
-      isReply: false,
-    };
+function unwrapMessage(message) {
+  let current = message;
+  // WhatsApp puede envolver el contenido en ephemeral/viewOnce wrappers.
+  for (let i = 0; i < 5 && current; i += 1) {
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+      continue;
+    }
+    if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+      continue;
+    }
+    if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+      continue;
+    }
+    if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+      continue;
+    }
+    break;
   }
+  return current || {};
+}
 
-  let text =
+/** Extrae comando, multimedia actual y multimedia citada. */
+function getCommandAndMedia(msg) {
+  const m = unwrapMessage(msg.message);
+  const text = (
     m.conversation ||
     m.extendedTextMessage?.text ||
     m.imageMessage?.caption ||
     m.videoMessage?.caption ||
     m.documentMessage?.caption ||
-    '';
-
-  text = text.trim().toLowerCase();
+    ''
+  ).trim();
 
   const context =
     m.extendedTextMessage?.contextInfo ||
     m.imageMessage?.contextInfo ||
     m.videoMessage?.contextInfo ||
-    m.documentMessage?.contextInfo;
+    m.documentMessage?.contextInfo ||
+    m.stickerMessage?.contextInfo ||
+    m.audioMessage?.contextInfo;
 
-  const quoted = context?.quotedMessage;
-  const isReply = Boolean(quoted);
+  const quoted = context?.quotedMessage
+    ? unwrapMessage(context.quotedMessage)
+    : null;
+
+  const currentHasMedia = Boolean(
+    m.imageMessage || m.videoMessage || m.stickerMessage ||
+    m.documentMessage || m.audioMessage
+  );
 
   let mediaMsg = null;
-
-  if (
-    m.imageMessage ||
-    m.videoMessage ||
-    m.stickerMessage ||
-    m.documentMessage ||
-    m.audioMessage
-  ) {
-    mediaMsg = msg;
+  if (currentHasMedia) {
+    mediaMsg = { ...msg, message: m };
   } else if (quoted) {
     mediaMsg = {
       key: {
         remoteJid: msg.key.remoteJid,
         id: context.stanzaId,
-        fromMe: false,
+        fromMe: Boolean(context.participant === sock?.user?.id),
         participant: context.participant,
       },
       message: quoted,
     };
   }
 
-  const prefix = config.prefix;
+  const prefix = String(config.prefix || '!');
+  const trimmed = text.trim();
   let cmd = null;
-
-  if (text.startsWith(prefix)) {
-    cmd = text.slice(prefix.length).split(/\s+/)[0];
+  if (trimmed.startsWith(prefix)) {
+    cmd = trimmed.slice(prefix.length).trim().split(/\s+/)[0]?.toLowerCase() || null;
   }
 
-  return {
-    cmd,
-    mediaMsg,
-    isReply,
-    text,
-  };
+  return { cmd, mediaMsg, isReply: Boolean(quoted), text: trimmed };
 }
 
-/**
- * Descarga multimedia de WhatsApp.
- */
 async function downloadMedia(msg) {
   const buffer = await downloadMediaMessage(
     msg,
@@ -158,43 +165,29 @@ async function downloadMedia(msg) {
       reuploadRequest: sock.updateMediaMessage,
     },
   );
-
   return buffer;
 }
 
-/**
- * Handler principal de mensajes.
- */
 async function handleMessage(msg) {
-  if (!msg?.message) return;
+  if (!msg?.message || !msg.key?.remoteJid) return;
 
   const jid = msg.key.remoteJid;
-
-  if (!jid) return;
-
   const fromMe = Boolean(msg.key.fromMe);
 
-  // Los mensajes propios solamente se permiten
-  // en el chat personal de la cuenta vinculada.
+  // Solo se admiten mensajes propios en el chat personal de la cuenta bot.
   if (fromMe && !isOwnPrivateChat(msg)) {
+    logger.debug({ jid, fromMe }, 'Mensaje propio ignorado: no es el chat personal');
     return;
   }
 
-  // Evitar procesar el mismo mensaje dos veces.
   const id = msg.key.id;
-
-  if (id && processed.has(id)) {
-    return;
-  }
-
-  if (id) {
-    processed.set(id, true);
-  }
+  if (id && processed.has(id)) return;
+  if (id) processed.set(id, true);
 
   const { cmd, mediaMsg } = getCommandAndMedia(msg);
-
-  // Los mensajes sin comandos no generan respuestas.
   if (!cmd) return;
+
+  logger.info({ cmd, jid, fromMe }, 'Comando recibido');
 
   try {
     switch (cmd) {
@@ -218,375 +211,216 @@ async function handleMessage(msg) {
 *Stickers con sonido (!sound):*
 Envía un video corto (máx. ${config.maxDurationSec}s) y escribe *!sound*.
 El bot crea un sticker animado con audio integrado.`;
-
-        await sock.sendMessage(
-          jid,
-          { text: menu },
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, { text: menu }, { quoted: msg });
         break;
       }
 
       case 'ping': {
         const start = Date.now();
-
-        const sent = await sock.sendMessage(
-          jid,
-          { text: '🏓 pong...' },
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, { text: '🏓 pong...' }, { quoted: msg });
         const ms = Date.now() - start;
-
-        await sock.sendMessage(
-          jid,
-          { text: `🏓 pong (${ms} ms)` },
-          { quoted: sent },
-        );
-
+        await sock.sendMessage(jid, { text: `🏓 pong (${ms} ms)` });
         break;
       }
 
       case 'sticker':
       case 's': {
         if (!mediaMsg) {
-          await sock.sendMessage(
-            jid,
-            {
-              text:
-                '❌ Responde a una imagen, video o GIF, ' +
-                'o envíalo con el caption *!sticker*',
-            },
-            { quoted: msg },
-          );
-
+          await sock.sendMessage(jid, {
+            text: '❌ Responde a una imagen, video o GIF, o envíalo con el caption *!sticker*',
+          }, { quoted: msg });
           return;
         }
-
-        await sock.sendMessage(
-          jid,
-          { text: '⏳ Creando sticker...' },
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, { text: '⏳ Creando sticker...' }, { quoted: msg });
         const buffer = await downloadMedia(mediaMsg);
-
         checkSize(buffer, 'Media');
-
         const stickerMsg = await createSticker(buffer);
-
-        await sock.sendMessage(
-          jid,
-          stickerMsg,
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, stickerMsg, { quoted: msg });
         break;
       }
 
       case 'sound': {
         if (!mediaMsg) {
-          await sock.sendMessage(
-            jid,
-            {
-              text:
-                '❌ Envía o responde a un *video con audio* ' +
-                'y escribe *!sound*.\n' +
-                'Se creará un sticker animado con sonido integrado.',
-            },
-            { quoted: msg },
-          );
-
+          await sock.sendMessage(jid, {
+            text: '❌ Envía o responde a un *video con audio* y escribe *!sound*.',
+          }, { quoted: msg });
           return;
         }
-
-        const m = mediaMsg.message;
-
-        const isVideo =
+        const m = unwrapMessage(mediaMsg.message);
+        const isVideo = Boolean(
           m.videoMessage ||
-          (
-            m.documentMessage &&
-            (m.documentMessage.mimetype || '').startsWith('video/')
-          );
-
+          (m.documentMessage && (m.documentMessage.mimetype || '').startsWith('video/'))
+        );
         if (!isVideo) {
-          await sock.sendMessage(
-            jid,
-            {
-              text:
-                '❌ *!sound* solo funciona con videos que tengan audio.\n' +
-                'Para imágenes usa *!sticker*.',
-            },
-            { quoted: msg },
-          );
-
+          await sock.sendMessage(jid, {
+            text: '❌ *!sound* solo funciona con videos. Para imágenes usa *!sticker*.',
+          }, { quoted: msg });
           return;
         }
-
-        await sock.sendMessage(
-          jid,
-          {
-            text: '⏳ Creando sticker con sonido integrado...',
-          },
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, {
+          text: '⏳ Creando sticker con sonido integrado...',
+        }, { quoted: msg });
         const buffer = await downloadMedia(mediaMsg);
-
         checkSize(buffer, 'Video');
-
         const sound = await createSoundSticker(buffer);
-
-        await sendSoundSticker(
-          sock,
-          jid,
-          sound,
-          { quoted: msg },
-        );
-
-        await sock.sendMessage(
-          jid,
-          {
-            text:
-              '✅ Sticker con sonido enviado.\n' +
-              'Toca el sticker para reproducir el audio ' +
-              '(requiere WhatsApp actualizado).',
-          },
-          { quoted: msg },
-        );
-
+        await sendSoundSticker(sock, jid, sound, { quoted: msg });
+        await sock.sendMessage(jid, {
+          text: '✅ Sticker con sonido enviado. Toca el sticker para reproducir el audio (requiere WhatsApp actualizado).',
+        }, { quoted: msg });
         break;
       }
 
       case 'audio': {
         if (!mediaMsg) {
-          await sock.sendMessage(
-            jid,
-            {
-              text: '❌ Responde a un audio o video con *!audio*',
-            },
-            { quoted: msg },
-          );
-
+          await sock.sendMessage(jid, { text: '❌ Responde a un audio o video con *!audio*' }, { quoted: msg });
           return;
         }
-
-        await sock.sendMessage(
-          jid,
-          { text: '⏳ Procesando audio...' },
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, { text: '⏳ Procesando audio...' }, { quoted: msg });
         const buffer = await downloadMedia(mediaMsg);
-
         checkSize(buffer, 'Audio/Video');
-
         const opus = await processAudio(buffer);
-
-        await sock.sendMessage(
-          jid,
-          {
-            audio: opus,
-            mimetype: 'audio/ogg; codecs=opus',
-            ptt: false,
-          },
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, {
+          audio: opus,
+          mimetype: 'audio/ogg; codecs=opus',
+          ptt: false,
+        }, { quoted: msg });
         break;
       }
 
       case 'robar': {
-        if (!mediaMsg?.message?.stickerMessage) {
-          await sock.sendMessage(
-            jid,
-            {
-              text: '❌ Responde a un *sticker* con *!robar*',
-            },
-            { quoted: msg },
-          );
-
+        const m = mediaMsg ? unwrapMessage(mediaMsg.message) : null;
+        if (!m?.stickerMessage) {
+          await sock.sendMessage(jid, { text: '❌ Responde a un *sticker* con *!robar*' }, { quoted: msg });
           return;
         }
-
-        await sock.sendMessage(
-          jid,
-          { text: '⏳ Extrayendo sticker...' },
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, { text: '⏳ Extrayendo sticker...' }, { quoted: msg });
         const buffer = await downloadMedia(mediaMsg);
-
         const stickerMsg = await createSticker(buffer);
-
-        await sock.sendMessage(
-          jid,
-          stickerMsg,
-          { quoted: msg },
-        );
-
+        await sock.sendMessage(jid, stickerMsg, { quoted: msg });
         break;
       }
 
       default:
-        // Comando desconocido: ignorar.
+        logger.warn({ cmd, jid }, 'Comando desconocido');
         break;
     }
   } catch (err) {
-    logger.error(
-      { err, cmd },
-      'Error procesando comando',
-    );
-
+    logger.error({ err, cmd, jid }, 'Error procesando comando');
     try {
-      await sock.sendMessage(
-        jid,
-        {
-          text:
-            `❌ Error: ${err.message || 'No se pudo procesar el archivo'}`,
-        },
-        { quoted: msg },
-      );
+      await sock.sendMessage(jid, {
+        text: `❌ Error: ${err?.message || 'No se pudo procesar el archivo'}`,
+      }, { quoted: msg });
     } catch (sendError) {
-      logger.error(
-        { err: sendError },
-        'No se pudo enviar el mensaje de error',
-      );
+      logger.error({ err: sendError, jid }, 'No se pudo enviar el mensaje de error');
     }
   }
 }
 
-/**
- * Inicia o reinicia la conexión de WhatsApp.
- */
 export async function startBot() {
   if (isConnecting) return;
-
   isConnecting = true;
 
   try {
     await ensureTmp();
-
     applySoundStickerPatch();
 
-    const { state, saveCreds } = await useMultiFileAuthState(
-      config.sessionPath,
-    );
-
+    const { state, saveCreds } = await useMultiFileAuthState(config.sessionPath);
     const { version } = await fetchLatestBaileysVersion();
 
     sock = makeWASocket({
       version,
-
       auth: {
         creds: state.creds,
-        keys: makeCacheableSignalKeyStore(
-          state.keys,
-          pino({ level: 'silent' }),
-        ),
+        keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })),
       },
-
       logger: pino({ level: 'silent' }),
-
       printQRInTerminal: false,
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
       markOnlineOnConnect: false,
-
       getMessage: async () => undefined,
     });
 
     sock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('connection.update', async (update) => {
+    sock.ev.on('connection.update', (update) => {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        logger.info(
-          'Escanea el QR con WhatsApp → Dispositivos vinculados',
-        );
-
+        logger.info('Escanea el QR con WhatsApp → Dispositivos vinculados');
         qrcode.generate(qr, { small: true });
-
-        console.log(
-          '\n=== QR CODE (copia el texto si no se ve la imagen) ===\n',
-        );
-
+        console.log('\n=== QR CODE (copia el texto si no se ve la imagen) ===\n');
         console.log(qr);
-
-        console.log(
-          '\n=====================================================\n',
-        );
+        console.log('\n=====================================================\n');
       }
 
       if (connection === 'open') {
-        logger.info(
-          { user: sock.user?.id },
-          '✅ Conectado a WhatsApp',
-        );
-
+        logger.info({ user: sock.user?.id, lid: sock.user?.lid }, '✅ Conectado a WhatsApp');
         isConnecting = false;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
       }
 
       if (connection === 'close') {
-        const statusCode =
-          lastDisconnect?.error?.output?.statusCode;
-
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
         const shouldReconnect =
           statusCode !== DisconnectReason.loggedOut &&
           statusCode !== DisconnectReason.connectionReplaced;
 
-        logger.warn(
-          { statusCode, shouldReconnect },
-          'Conexión cerrada',
-        );
-
+        logger.warn({ statusCode, shouldReconnect }, 'Conexión cerrada');
         isConnecting = false;
 
-        if (shouldReconnect) {
-          logger.info(
-            `Reconectando en ${config.reconnectDelayMs} ms...`,
-          );
-
-          setTimeout(
-            () => startBot(),
-            config.reconnectDelayMs,
-          );
-        } else {
-          logger.error(
-            'Sesión cerrada (loggedOut o reemplazada). ' +
-            'Elimina la carpeta de sesión y vuelve a vincular.',
-          );
+        if (shouldReconnect && !reconnectTimer) {
+          logger.info(`Reconectando en ${config.reconnectDelayMs} ms...`);
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            startBot();
+          }, config.reconnectDelayMs);
+        } else if (!shouldReconnect) {
+          logger.error('Sesión cerrada o reemplazada. No se borró la sesión automáticamente.');
         }
       }
     });
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    sock.ev.on('messages.upsert', async ({ messages = [], type }) => {
+      // Registrar TODOS los tipos de evento para diagnosticar notify/append.
+      logger.info({
+        type,
+        count: messages.length,
+        messages: messages.map((msg) => {
+          const m = unwrapMessage(msg.message || {});
+          return {
+            fromMe: Boolean(msg.key?.fromMe),
+            jid: msg.key?.remoteJid,
+            id: msg.key?.id,
+            text: m.conversation || m.extendedTextMessage?.text ||
+              m.imageMessage?.caption || m.videoMessage?.caption ||
+              m.documentMessage?.caption || '',
+          };
+        }),
+      }, '📩 EVENTO messages.upsert');
+
+      // No reproducir mensajes históricos: solo procesar mensajes nuevos.
       if (type !== 'notify') return;
 
       for (const msg of messages) {
         try {
           await handleMessage(msg);
         } catch (err) {
-          logger.error(
-            { err },
-            'Error inesperado procesando mensaje',
-          );
+          logger.error({ err, jid: msg.key?.remoteJid }, 'Error inesperado procesando mensaje');
         }
       }
     });
   } catch (err) {
-    logger.error(
-      { err },
-      'Error al iniciar el bot',
-    );
-
+    logger.error({ err }, 'Error al iniciar el bot');
     isConnecting = false;
-
-    setTimeout(
-      () => startBot(),
-      config.reconnectDelayMs * 2,
-    );
+    if (!reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        startBot();
+      }, config.reconnectDelayMs * 2);
+    }
   }
 }
