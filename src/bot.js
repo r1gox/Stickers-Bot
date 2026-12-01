@@ -20,6 +20,8 @@ import {
   processAudio,
   checkSize,
   ensureTmp,
+  getVideoDuration,
+  cleanupTmp,
 } from './media.js';
 
 import {
@@ -32,9 +34,17 @@ const processed = new NodeCache({
   checkperiod: 30,
 });
 
+const userCooldowns = new Map();
+const activeUsers = new Set();
+let activeJobs = 0;
+
+const MAX_CONCURRENT_JOBS = config.maxConcurrentJobs;
+const HEAVY_COMMANDS = new Set(['sticker', 's', 'sound', 'audio', 'robar']);
+
 let sock = null;
 let isConnecting = false;
 let reconnectTimer = null;
+let cleanupTimer = null;
 
 /** Normaliza un JID quitando el identificador de dispositivo. */
 function normalizeJid(jid) {
@@ -46,10 +56,7 @@ function normalizeJid(jid) {
   return `${user}@${server}`;
 }
 
-/**
- * Baileys puede identificar la misma cuenta mediante PN (@s.whatsapp.net)
- * o LID (@lid). Comparamos ambos identificadores propios cuando existen.
- */
+/** Compara identificadores PN y LID propios sin mezclar ambos formatos. */
 function isOwnPrivateChat(msg) {
   const remoteJid = normalizeJid(msg?.key?.remoteJid);
   if (!remoteJid || !sock?.user) return false;
@@ -63,8 +70,6 @@ function isOwnPrivateChat(msg) {
 
   if (ownJids.includes(remoteJid)) return true;
 
-  // Fallback seguro: comparar números solamente entre JID telefónicos,
-  // nunca comparar los dígitos de un LID con los de un número telefónico.
   if (server === 's.whatsapp.net') {
     const remoteNumber = remoteJid.split('@')[0];
     return ownJids.some((jid) =>
@@ -72,13 +77,25 @@ function isOwnPrivateChat(msg) {
       jid.split('@')[0] === remoteNumber
     );
   }
-
   return false;
+}
+
+/** Obtiene el identificador de quien escribió, también dentro de grupos. */
+function getSenderJid(msg) {
+  const remoteJid = msg?.key?.remoteJid || '';
+  if (remoteJid.endsWith('@g.us')) {
+    return normalizeJid(
+      msg?.key?.participant ||
+      msg?.key?.participantAlt ||
+      msg?.participant ||
+      ''
+    ) || 'unknown-group-member';
+  }
+  return normalizeJid(remoteJid) || 'unknown-sender';
 }
 
 function unwrapMessage(message) {
   let current = message;
-  // WhatsApp puede envolver el contenido en ephemeral/viewOnce wrappers.
   for (let i = 0; i < 5 && current; i += 1) {
     if (current.ephemeralMessage?.message) {
       current = current.ephemeralMessage.message;
@@ -138,25 +155,43 @@ function getCommandAndMedia(msg) {
       key: {
         remoteJid: msg.key.remoteJid,
         id: context.stanzaId,
-        fromMe: Boolean(context.participant === sock?.user?.id),
+        fromMe: false,
         participant: context.participant,
+        participantAlt: context.participantAlt,
       },
       message: quoted,
     };
   }
 
   const prefix = String(config.prefix || '!');
-  const trimmed = text.trim();
   let cmd = null;
-  if (trimmed.startsWith(prefix)) {
-    cmd = trimmed.slice(prefix.length).trim().split(/\s+/)[0]?.toLowerCase() || null;
+  if (text.startsWith(prefix)) {
+    cmd = text.slice(prefix.length).trim().split(/\s+/)[0]?.toLowerCase() || null;
   }
 
-  return { cmd, mediaMsg, isReply: Boolean(quoted), text: trimmed };
+  return { cmd, mediaMsg, isReply: Boolean(quoted), text };
+}
+
+function isVideoMessage(message) {
+  const m = unwrapMessage(message);
+  return Boolean(
+    m.videoMessage ||
+    (m.documentMessage && (m.documentMessage.mimetype || '').startsWith('video/'))
+  );
+}
+
+async function validateVideoDuration(buffer) {
+  const seconds = await getVideoDuration(buffer);
+  if (seconds < config.minVideoDurationSec) {
+    throw new Error(
+      `El video debe durar mínimo ${config.minVideoDurationSec} segundos. El tuyo dura ${seconds.toFixed(1)} segundos.`
+    );
+  }
+  return seconds;
 }
 
 async function downloadMedia(msg) {
-  const buffer = await downloadMediaMessage(
+  return downloadMediaMessage(
     msg,
     'buffer',
     {},
@@ -165,7 +200,34 @@ async function downloadMedia(msg) {
       reuploadRequest: sock.updateMediaMessage,
     },
   );
-  return buffer;
+}
+
+function checkUserLimit(senderKey) {
+  const now = Date.now();
+  const cooldownUntil = userCooldowns.get(senderKey) || 0;
+
+  if (activeUsers.has(senderKey)) {
+    return { allowed: false, message: '⏳ Ya tienes una tarea en proceso. Espera a que termine antes de enviar otra.' };
+  }
+  if (cooldownUntil > now) {
+    const seconds = Math.ceil((cooldownUntil - now) / 1000);
+    return { allowed: false, message: `🕒 Para evitar saturar el bot, puedes usar otro comando de archivos en ${seconds} segundos.` };
+  }
+  if (activeJobs >= MAX_CONCURRENT_JOBS) {
+    return { allowed: false, message: '⚠️ El bot está procesando otras solicitudes. Inténtalo en unos segundos.' };
+  }
+
+  activeUsers.add(senderKey);
+  activeJobs += 1;
+  userCooldowns.set(senderKey, now + config.userCooldownMs);
+
+  // Evita que el mapa crezca indefinidamente.
+  if (userCooldowns.size > 2000) {
+    for (const [key, until] of userCooldowns) {
+      if (until <= now) userCooldowns.delete(key);
+    }
+  }
+  return { allowed: true };
 }
 
 async function handleMessage(msg) {
@@ -174,11 +236,9 @@ async function handleMessage(msg) {
   const jid = msg.key.remoteJid;
   const fromMe = Boolean(msg.key.fromMe);
 
-  // Solo se admiten mensajes propios en el chat personal de la cuenta bot.
-  if (fromMe && !isOwnPrivateChat(msg)) {
-    logger.debug({ jid, fromMe }, 'Mensaje propio ignorado: no es el chat personal');
-    return;
-  }
+  // Permite mensajes normales de usuarios en chats privados y grupos.
+  // Los mensajes propios solo se admiten en el chat personal del bot.
+  if (fromMe && !isOwnPrivateChat(msg)) return;
 
   const id = msg.key.id;
   if (id && processed.has(id)) return;
@@ -187,7 +247,24 @@ async function handleMessage(msg) {
   const { cmd, mediaMsg } = getCommandAndMedia(msg);
   if (!cmd) return;
 
-  logger.info({ cmd, jid, fromMe }, 'Comando recibido');
+  const senderKey = getSenderJid(msg);
+  const isHeavy = HEAVY_COMMANDS.has(cmd);
+
+  logger.info({
+    cmd,
+    jid,
+    sender: senderKey,
+    fromMe,
+    isGroup: jid.endsWith('@g.us'),
+  }, 'Comando recibido');
+
+  if (isHeavy) {
+    const limit = checkUserLimit(senderKey);
+    if (!limit.allowed) {
+      await sock.sendMessage(jid, { text: limit.message }, { quoted: msg });
+      return;
+    }
+  }
 
   try {
     switch (cmd) {
@@ -208,18 +285,21 @@ async function handleMessage(msg) {
 1. Envía una imagen/video con el comando en el caption, o
 2. Responde a una imagen/video con el comando.
 
-*Stickers con sonido (!sound):*
-Envía un video corto (máx. ${config.maxDurationSec}s) y escribe *!sound*.
-El bot crea un sticker animado con audio integrado.`;
+*Videos:*
+Deben durar mínimo ${config.minVideoDurationSec} segundos. Los stickers animados usan un máximo de ${config.maxDurationSec} segundos.
+
+*Límite de uso:*
+Un proceso por persona a la vez y ${Math.ceil(config.userCooldownMs / 1000)} segundos entre solicitudes de archivos.
+También puedes agregarme a un grupo y usar los comandos ahí.`;
         await sock.sendMessage(jid, { text: menu }, { quoted: msg });
         break;
       }
 
       case 'ping': {
         const start = Date.now();
-        await sock.sendMessage(jid, { text: '🏓 pong...' }, { quoted: msg });
+        const sent = await sock.sendMessage(jid, { text: '🏓 pong...' }, { quoted: msg });
         const ms = Date.now() - start;
-        await sock.sendMessage(jid, { text: `🏓 pong (${ms} ms)` });
+        await sock.sendMessage(jid, { text: `🏓 pong (${ms} ms)` }, { quoted: sent });
         break;
       }
 
@@ -231,9 +311,15 @@ El bot crea un sticker animado con audio integrado.`;
           }, { quoted: msg });
           return;
         }
+
         await sock.sendMessage(jid, { text: '⏳ Creando sticker...' }, { quoted: msg });
         const buffer = await downloadMedia(mediaMsg);
         checkSize(buffer, 'Media');
+
+        if (isVideoMessage(mediaMsg.message)) {
+          await validateVideoDuration(buffer);
+        }
+
         const stickerMsg = await createSticker(buffer);
         await sock.sendMessage(jid, stickerMsg, { quoted: msg });
         break;
@@ -246,22 +332,21 @@ El bot crea un sticker animado con audio integrado.`;
           }, { quoted: msg });
           return;
         }
-        const m = unwrapMessage(mediaMsg.message);
-        const isVideo = Boolean(
-          m.videoMessage ||
-          (m.documentMessage && (m.documentMessage.mimetype || '').startsWith('video/'))
-        );
-        if (!isVideo) {
+        if (!isVideoMessage(mediaMsg.message)) {
           await sock.sendMessage(jid, {
             text: '❌ *!sound* solo funciona con videos. Para imágenes usa *!sticker*.',
           }, { quoted: msg });
           return;
         }
+
         await sock.sendMessage(jid, {
           text: '⏳ Creando sticker con sonido integrado...',
         }, { quoted: msg });
+
         const buffer = await downloadMedia(mediaMsg);
         checkSize(buffer, 'Video');
+        await validateVideoDuration(buffer);
+
         const sound = await createSoundSticker(buffer);
         await sendSoundSticker(sock, jid, sound, { quoted: msg });
         await sock.sendMessage(jid, {
@@ -295,6 +380,7 @@ El bot crea un sticker animado con audio integrado.`;
         }
         await sock.sendMessage(jid, { text: '⏳ Extrayendo sticker...' }, { quoted: msg });
         const buffer = await downloadMedia(mediaMsg);
+        checkSize(buffer, 'Sticker');
         const stickerMsg = await createSticker(buffer);
         await sock.sendMessage(jid, stickerMsg, { quoted: msg });
         break;
@@ -305,13 +391,18 @@ El bot crea un sticker animado con audio integrado.`;
         break;
     }
   } catch (err) {
-    logger.error({ err, cmd, jid }, 'Error procesando comando');
+    logger.error({ err, cmd, jid, sender: senderKey }, 'Error procesando comando');
     try {
       await sock.sendMessage(jid, {
         text: `❌ Error: ${err?.message || 'No se pudo procesar el archivo'}`,
       }, { quoted: msg });
     } catch (sendError) {
       logger.error({ err: sendError, jid }, 'No se pudo enviar el mensaje de error');
+    }
+  } finally {
+    if (isHeavy) {
+      activeUsers.delete(senderKey);
+      activeJobs = Math.max(0, activeJobs - 1);
     }
   }
 }
@@ -322,6 +413,16 @@ export async function startBot() {
 
   try {
     await ensureTmp();
+    await cleanupTmp(0); // Al iniciar, elimina temporales abandonados de ejecuciones anteriores.
+    if (!cleanupTimer) {
+      cleanupTimer = setInterval(() => {
+        cleanupTmp(config.tmpMaxAgeMs).catch((err) =>
+          logger.warn({ err }, 'No se pudieron limpiar archivos temporales')
+        );
+      }, config.tmpCleanupIntervalMs);
+      cleanupTimer.unref?.();
+    }
+
     applySoundStickerPatch();
 
     const { state, saveCreds } = await useMultiFileAuthState(config.sessionPath);
@@ -385,7 +486,6 @@ export async function startBot() {
     });
 
     sock.ev.on('messages.upsert', async ({ messages = [], type }) => {
-      // Registrar TODOS los tipos de evento para diagnosticar notify/append.
       logger.info({
         type,
         count: messages.length,
@@ -394,6 +494,7 @@ export async function startBot() {
           return {
             fromMe: Boolean(msg.key?.fromMe),
             jid: msg.key?.remoteJid,
+            participant: msg.key?.participant || msg.key?.participantAlt,
             id: msg.key?.id,
             text: m.conversation || m.extendedTextMessage?.text ||
               m.imageMessage?.caption || m.videoMessage?.caption ||
@@ -402,7 +503,6 @@ export async function startBot() {
         }),
       }, '📩 EVENTO messages.upsert');
 
-      // No reproducir mensajes históricos: solo procesar mensajes nuevos.
       if (type !== 'notify') return;
 
       for (const msg of messages) {
