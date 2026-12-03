@@ -29,6 +29,10 @@ import {
   sendSoundSticker,
 } from './sound-sticker.js';
 
+// Antes era 'silent': ocultaba errores de descifrado (Bad MAC, No session...), que son
+// la causa típica de "conecta pero no responde". Con 'warn' se ven en los logs de Render.
+const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' });
+
 const processed = new NodeCache({
   stdTTL: config.processedMsgTTL / 1000,
   checkperiod: 30,
@@ -434,7 +438,7 @@ export async function startBot() {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })),
       },
-      logger: pino({ level: 'silent' }),
+      logger: baileysLogger,
       printQRInTerminal: false,
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
@@ -470,7 +474,17 @@ export async function startBot() {
           statusCode !== DisconnectReason.loggedOut &&
           statusCode !== DisconnectReason.connectionReplaced;
 
-        logger.warn({ statusCode, shouldReconnect }, 'Conexión cerrada');
+        logger.warn({
+          statusCode,
+          shouldReconnect,
+          reason: lastDisconnect?.error?.message,
+        }, 'Conexión cerrada');
+        if (statusCode === DisconnectReason.connectionReplaced) {
+          logger.error('connectionReplaced: hay OTRA instancia usando esta misma sesión. Apaga la otra (deploy viejo, PC local, etc.).');
+        }
+        if (statusCode === DisconnectReason.loggedOut) {
+          logger.error('loggedOut: el dispositivo fue desvinculado. Borra SESSION_PATH y escanea el QR de nuevo.');
+        }
         isConnecting = false;
 
         if (shouldReconnect && !reconnectTimer) {
@@ -493,9 +507,21 @@ export async function startBot() {
         count: messages.length,
       }, '📩 EVENTO messages.upsert');
 
-  // Procesar notificaciones entrantes y mensajes añadidos.
+      // Procesar notificaciones entrantes y mensajes añadidos.
       if (type !== 'notify' && type !== 'append') return;
       for (const msg of messages) {
+        // 'append' suele ser historial sincronizado: ignora lo viejo para no repetir comandos.
+        const ts = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0);
+        if (type === 'append' && ts && Date.now() - ts * 1000 > 2 * 60 * 1000) continue;
+
+        logger.info({
+          type,
+          jid: msg.key?.remoteJid,
+          fromMe: msg.key?.fromMe,
+          kinds: Object.keys(msg.message || {}),
+          stub: msg.messageStubType,
+        }, '  ↳ mensaje');
+
         try {
           await handleMessage(msg);
         } catch (err) {
