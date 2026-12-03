@@ -444,6 +444,7 @@ export async function startBot() {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       getMessage: async () => undefined,
+      shouldIgnoreJid: (jid) => jid === 'status@broadcast',
     });
 
     sock.ev.on('creds.update', saveCreds);
