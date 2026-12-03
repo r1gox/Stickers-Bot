@@ -485,34 +485,28 @@ export async function startBot() {
       }
     });
 
+
+
     sock.ev.on('messages.upsert', async ({ messages = [], type }) => {
       logger.info({
         type,
         count: messages.length,
-        messages: messages.map((msg) => {
-          const m = unwrapMessage(msg.message || {});
-          return {
-            fromMe: Boolean(msg.key?.fromMe),
-            jid: msg.key?.remoteJid,
-            participant: msg.key?.participant || msg.key?.participantAlt,
-            id: msg.key?.id,
-            text: m.conversation || m.extendedTextMessage?.text ||
-              m.imageMessage?.caption || m.videoMessage?.caption ||
-              m.documentMessage?.caption || '',
-          };
-        }),
       }, '📩 EVENTO messages.upsert');
 
-      if (type !== 'notify') return;
-
+  // Procesar notificaciones entrantes y mensajes añadidos.
+      if (type !== 'notify' && type !== 'append') return;
       for (const msg of messages) {
         try {
           await handleMessage(msg);
         } catch (err) {
-          logger.error({ err, jid: msg.key?.remoteJid }, 'Error inesperado procesando mensaje');
+          logger.error(
+            { err, jid: msg.key?.remoteJid },
+            'Error inesperado procesando mensaje'
+          );
         }
       }
     });
+
   } catch (err) {
     logger.error({ err }, 'Error al iniciar el bot');
     isConnecting = false;
