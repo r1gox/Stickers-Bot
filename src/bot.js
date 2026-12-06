@@ -449,7 +449,7 @@ export async function startBot() {
 
     sock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('connection.update', (update) => {
+    sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -462,6 +462,16 @@ export async function startBot() {
 
       if (connection === 'open') {
         logger.info({ user: sock.user?.id, lid: sock.user?.lid }, '✅ Conectado a WhatsApp');
+
+        // Intenta mantener las notificaciones activas en el teléfono vinculado.
+        // No cambia los comandos ni el procesamiento de mensajes.
+        try {
+          await sock.sendPresenceUpdate('unavailable');
+          logger.info('✅ Presencia unavailable enviada para favorecer las notificaciones del teléfono');
+        } catch (err) {
+          logger.warn({ err }, '⚠️ No se pudo actualizar la presencia de WhatsApp');
+        }
+
         isConnecting = false;
         if (reconnectTimer) {
           clearTimeout(reconnectTimer);
