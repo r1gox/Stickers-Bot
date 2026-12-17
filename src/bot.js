@@ -7,6 +7,8 @@ import {
   makeCacheableSignalKeyStore,
 } from '@whiskeysockets/baileys';
 
+import fs from 'fs/promises';
+import path from 'path';
 import NodeCache from 'node-cache';
 import qrcode from 'qrcode-terminal';
 import pino from 'pino';
@@ -411,6 +413,35 @@ También puedes agregarme a un grupo y usar los comandos ahí.`;
   }
 }
 
+/** Borra la sesión guardada y vuelve a arrancar para que WhatsApp genere un QR nuevo. */
+async function resetSessionAndRestart() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  try {
+    sock?.ev?.removeAllListeners?.();
+    sock?.end?.(undefined);
+  } catch {}
+  sock = null;
+
+  try {
+    await fs.mkdir(config.sessionPath, { recursive: true });
+    const entries = await fs.readdir(config.sessionPath);
+    await Promise.all(entries.map((e) =>
+      fs.rm(path.join(config.sessionPath, e), { recursive: true, force: true })
+    ));
+    logger.info('Sesión vieja eliminada.');
+  } catch (err) {
+    logger.error({ err }, 'No se pudo borrar la sesión vieja');
+  }
+
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startBot();
+  }, config.reconnectDelayMs);
+}
+
 export async function startBot() {
   if (isConnecting) return;
   isConnecting = true;
@@ -431,7 +462,6 @@ export async function startBot() {
 
     const { state, saveCreds } = await useMultiFileAuthState(config.sessionPath);
     const { version } = await fetchLatestBaileysVersion();
-
     sock = makeWASocket({
       version,
       auth: {
@@ -494,7 +524,10 @@ export async function startBot() {
           logger.error('connectionReplaced: hay OTRA instancia usando esta misma sesión. Apaga la otra (deploy viejo, PC local, etc.).');
         }
         if (statusCode === DisconnectReason.loggedOut) {
-          logger.error('loggedOut: el dispositivo fue desvinculado. Borra SESSION_PATH y escanea el QR de nuevo.');
+          logger.error('loggedOut: sesión cerrada. Borrando sesión vieja y generando un QR nuevo...');
+          isConnecting = false;
+          resetSessionAndRestart();
+          return;
         }
         isConnecting = false;
 
@@ -505,7 +538,7 @@ export async function startBot() {
             startBot();
           }, config.reconnectDelayMs);
         } else if (!shouldReconnect) {
-          logger.error('Sesión cerrada o reemplazada. No se borró la sesión automáticamente.');
+          logger.error('Conexión reemplazada por otra instancia. No se reconecta.');
         }
       }
     });
